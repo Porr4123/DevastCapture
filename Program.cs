@@ -1,0 +1,183 @@
+using System.Diagnostics;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json.Nodes;
+
+// DevastCapture - grava os frames WebSocket (entrada/saída) de uma aba do navegador
+// usando o Chrome DevTools Protocol. Passivo: só observa o que o seu navegador já envia/recebe.
+//
+// Uso:
+//   dotnet run -- --launch                 (abre o Chrome com depuração e carrega devast.io)
+//   dotnet run -- --reload                 (anexa a um Chrome já aberto com --remote-debugging-port=9222)
+// Opções: --port 9222  --filter devast.io  --out arquivo.jsonl  --chrome "caminho\chrome.exe"
+
+string Arg(string name, string def)
+{
+    var i = Array.IndexOf(args, name);
+    return i >= 0 && i + 1 < args.Length ? args[i + 1] : def;
+}
+
+int port = int.Parse(Arg("--port", "9222"));
+string filter = Arg("--filter", "devast.io");
+string outFile = Arg("--out", $"devast_{DateTime.Now:yyyyMMdd_HHmmss}.jsonl");
+bool launch = args.Contains("--launch");
+bool reload = launch || args.Contains("--reload");
+
+using var cts = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+if (launch) LaunchBrowser(port, Arg("--chrome", ""), filter);
+
+var sw = Stopwatch.StartNew();
+long count = 0, bytesIn = 0, bytesOut = 0, framesIn = 0, framesOut = 0;
+var urls = new Dictionary<string, string>();
+using var writer = new StreamWriter(outFile, append: false, new UTF8Encoding(false)) { AutoFlush = true };
+
+try
+{
+    // 1) Descobrir a aba do jogo
+    using var http = new HttpClient();
+    string? wsUrl = null;
+    while (wsUrl == null)
+    {
+        try
+        {
+            var json = await http.GetStringAsync($"http://127.0.0.1:{port}/json/list", cts.Token);
+            foreach (var t in JsonNode.Parse(json)!.AsArray())
+            {
+                var url = (string?)t?["url"] ?? "";
+                if ((string?)t?["type"] == "page" && url.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                {
+                    wsUrl = (string?)t?["webSocketDebuggerUrl"];
+                    break;
+                }
+            }
+        }
+        catch (HttpRequestException) { }
+
+        if (wsUrl == null)
+        {
+            Console.WriteLine($"Aguardando aba com '{filter}' na porta {port}...");
+            await Task.Delay(1500, cts.Token);
+        }
+    }
+
+    // 2) Conectar ao CDP e ligar a captura de rede
+    using var ws = new ClientWebSocket();
+    await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
+    await SendCmd(ws, 1, "Network.enable");
+    if (reload)
+    {
+        // WebSockets abertos antes de anexar não são vistos; recarregar garante captura desde o início.
+        await SendCmd(ws, 2, "Page.enable");
+        await SendCmd(ws, 3, "Page.reload");
+    }
+    Console.WriteLine($"Capturando -> {Path.GetFullPath(outFile)}  (Ctrl+C para parar)\n");
+
+    // 3) Loop de eventos
+    var buf = new byte[64 * 1024];
+    while (!cts.IsCancellationRequested && ws.State == WebSocketState.Open)
+    {
+        using var ms = new MemoryStream();
+        WebSocketReceiveResult res;
+        do
+        {
+            res = await ws.ReceiveAsync(buf, cts.Token);
+            if (res.MessageType == WebSocketMessageType.Close) goto done;
+            ms.Write(buf, 0, res.Count);
+        } while (!res.EndOfMessage);
+
+        var msg = JsonNode.Parse(Encoding.UTF8.GetString(ms.ToArray()));
+        var method = (string?)msg?["method"];
+        var p = msg?["params"];
+        if (method == null || p == null) continue;
+
+        switch (method)
+        {
+            case "Network.webSocketCreated":
+                urls[(string)p["requestId"]!] = (string)p["url"]!;
+                Console.WriteLine($"[ws aberto] {(string)p["url"]!}");
+                break;
+            case "Network.webSocketFrameSent":
+                Record("out", p);
+                break;
+            case "Network.webSocketFrameReceived":
+                Record("in", p);
+                break;
+            case "Network.webSocketClosed":
+                Console.WriteLine($"[ws fechado] {(urls.TryGetValue((string)p["requestId"]!, out var u) ? u : "?")}");
+                break;
+        }
+    }
+done:;
+}
+catch (OperationCanceledException) { }
+
+Console.WriteLine($"\nResumo: {count} frames | entrada {framesIn} ({bytesIn} B) | saída {framesOut} ({bytesOut} B) | {sw.Elapsed:mm\\:ss}");
+Console.WriteLine($"Arquivo: {Path.GetFullPath(outFile)}");
+
+void Record(string dir, JsonNode p)
+{
+    var r = p["response"]!;
+    int op = (int)r["opcode"]!;
+    string data = (string?)r["payloadData"] ?? "";
+    byte[] raw = op == 2 ? Convert.FromBase64String(data) : Encoding.UTF8.GetBytes(data);
+    var rid = (string)p["requestId"]!;
+
+    var o = new JsonObject
+    {
+        ["n"] = ++count,
+        ["t_ms"] = sw.ElapsedMilliseconds,
+        ["utc"] = DateTime.UtcNow.ToString("O"),
+        ["cdp_ts"] = (double)p["timestamp"]!,
+        ["dir"] = dir,
+        ["ws"] = urls.TryGetValue(rid, out var url) ? url : rid,
+        ["opcode"] = op,
+        ["len"] = raw.Length,
+    };
+    if (op == 2)
+    {
+        o["b64"] = data;
+        o["hex_head"] = Convert.ToHexString(raw, 0, Math.Min(raw.Length, 32));
+    }
+    else o["text"] = data;
+    writer.WriteLine(o.ToJsonString());
+
+    if (dir == "in") { framesIn++; bytesIn += raw.Length; } else { framesOut++; bytesOut += raw.Length; }
+    string preview = op == 2 ? Convert.ToHexString(raw, 0, Math.Min(raw.Length, 24)) : data[..Math.Min(data.Length, 60)];
+    Console.WriteLine($"{sw.ElapsedMilliseconds,8} ms {(dir == "in" ? "<-" : "->")} {raw.Length,6} B  {preview}");
+}
+
+static Task SendCmd(ClientWebSocket ws, int id, string method)
+{
+    var bytes = Encoding.UTF8.GetBytes(new JsonObject { ["id"] = id, ["method"] = method }.ToJsonString());
+    return ws.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
+}
+
+static void LaunchBrowser(int port, string custom, string site)
+{
+    var pf = Environment.GetEnvironmentVariable("ProgramFiles") ?? "";
+    var pf86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)") ?? "";
+    var local = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "";
+    var candidates = new[]
+    {
+        custom,
+        Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+        Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+        Path.Combine(local, @"Google\Chrome\Application\chrome.exe"),
+        Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+    };
+    var exe = candidates.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c) && File.Exists(c));
+    if (exe == null)
+    {
+        Console.WriteLine("Chrome/Edge não encontrado. Use --chrome \"caminho\".");
+        return;
+    }
+    var profile = Path.Combine(Path.GetTempPath(), "devast-capture-profile");
+    Process.Start(new ProcessStartInfo(exe,
+        $"--remote-debugging-port={port} --user-data-dir=\"{profile}\" https://{site}")
+    { UseShellExecute = false });
+}
