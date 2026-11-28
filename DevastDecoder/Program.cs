@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ using System.Text.Json;
 
 // tipo 0x14: bytes apos o 1o sao XOR com uma chave que MUDA por sessao (0xCF, 0x8F...): detectada abaixo
 const int RecordSize = 20;                   // registro de 20 bytes apos 1 byte de cabecalho
+CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;   // CSV/JSON sempre com ponto decimal (mesmo em pt-BR)
 // id do jogador local: registro tipo A mais frequente (muda por sessao), detectado abaixo
 
 // frames de saida de 6 bytes (47 5B 7D B9 <b4> C9): b4 -> direcao (observado vs deslocamento)
@@ -104,7 +106,7 @@ wOther.WriteLine("t_ms,type,len,hex");
 wText.WriteLine("t_ms,text");
 wOut.WriteLine("t_ms,len,dir6,hex");
 wTrack.WriteLine("t_ms,x,y,x2,y2,b2");
-wAligned.WriteLine("t_ms,x,y,x2,y2,angle_b2,last_out_dir,last_out_hex,ms_since_out");
+wAligned.WriteLine("t_ms,x,y,x2,y2,angle_b2,last_out_dir,last_out_hex,ms_since_out,mouse_x,mouse_y,mouse_nx,mouse_ny,keys_held");
 wMarkers.WriteLine("t_ms,dir,opcode,len,xor_key,offset,hex");
 
 long frames = 0, firstT = long.MaxValue, lastT = 0, in14 = 0, records = 0;
@@ -114,6 +116,91 @@ var countDir = new SortedDictionary<string, long>();
 long markerHits = 0;
 double dist = 0; long prevT = 0; int prevX = 0, prevY = 0; bool havePrev = false; long jumps = 0;
 string lastOutDir = ""; string lastOutHex = ""; long lastOutT = 0;
+
+// --- entrada (teclado/mouse) gravada pelo DevastCapture em <arquivo>_input.jsonl, se existir ---
+string inputPath = Path.ChangeExtension(input, null) + "_input.jsonl";
+var mouse = new List<MouseSample>();
+var keyEvents = new List<KeyEvent>();
+var heldKeys = new HashSet<string>();
+int mi = 0, ki = 0;
+double offsetMs = double.NaN;
+foreach (var first in File.ReadLines(input))
+{
+    if (string.IsNullOrWhiteSpace(first)) continue;
+    using var fd = JsonDocument.Parse(first);
+    var fr = fd.RootElement;
+    var utc0 = DateTime.Parse(fr.GetProperty("utc").GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+    // epoch (ms) do 1o frame menos o seu t_ms = deslocamento entre o relogio de epoch e o t_ms do capturador
+    offsetMs = (utc0.Ticks - DateTime.UnixEpoch.Ticks) / 10000.0 - fr.GetProperty("t_ms").GetInt64();
+    break;
+}
+if (!double.IsNaN(offsetMs) && File.Exists(inputPath))
+{
+    using var wEv = Open("input_events.csv");
+    using var wMs = Open("input_mouse.csv");
+    wEv.WriteLine("t_ms,kind,code,button,mods,x,y,wheel_dy");
+    wMs.WriteLine("t_ms,x,y,dx,dy,w,h,nx,ny");
+    foreach (var il in File.ReadLines(inputPath))
+    {
+        if (string.IsNullOrWhiteSpace(il)) continue;
+        JsonDocument idoc;
+        try { idoc = JsonDocument.Parse(il); } catch (JsonException) { continue; }
+        using (idoc)
+        {
+            if (!idoc.RootElement.TryGetProperty("p", out var pp) || pp.ValueKind != JsonValueKind.Object) continue;
+            int w = (int)Num(pp, "w"), h = (int)Num(pp, "h");
+            if (!pp.TryGetProperty("ev", out var evs) || evs.ValueKind != JsonValueKind.Array) continue;
+            foreach (var e in evs.EnumerateArray())
+            {
+                if (e.ValueKind != JsonValueKind.Object) continue;
+                string kind = Str(e, "k");
+                double tt = Num(e, "t") - offsetMs;      // mesma escala do t_ms dos frames
+                switch (kind)
+                {
+                    case "m":
+                        {
+                            double x = Num(e, "x"), y = Num(e, "y");
+                            mouse.Add(new MouseSample(tt, x, y, w, h));
+                            wMs.WriteLine(string.Join(",", F(tt), F(x), F(y), F(Num(e, "dx")), F(Num(e, "dy")), w, h,
+                                w > 0 ? F(x / w, "F4") : "", h > 0 ? F(y / h, "F4") : ""));
+                            break;
+                        }
+                    case "kd":
+                    case "ku":
+                        {
+                            string code = Str(e, "c");
+                            keyEvents.Add(new KeyEvent(tt, kind, code));
+                            wEv.WriteLine($"{F(tt)},{kind},{code},,{(int)Num(e, "m")},,,");
+                            break;
+                        }
+                    case "md":
+                    case "mu":
+                        {
+                            int btn = (int)Num(e, "b");
+                            keyEvents.Add(new KeyEvent(tt, kind, "Mouse" + btn));
+                            wEv.WriteLine($"{F(tt)},{kind},Mouse{btn},{btn},,{F(Num(e, "x"))},{F(Num(e, "y"))},");
+                            break;
+                        }
+                    case "wh":
+                        wEv.WriteLine($"{F(tt)},wh,,,,,,{F(Num(e, "dy"))}");
+                        break;
+                    case "blur":
+                    case "focus":
+                        keyEvents.Add(new KeyEvent(tt, kind, ""));
+                        wEv.WriteLine($"{F(tt)},{kind},,,,,,");
+                        break;
+                }
+            }
+        }
+    }
+    mouse.Sort((p1, p2) => p1.T.CompareTo(p2.T));
+    keyEvents.Sort((p1, p2) => p1.T.CompareTo(p2.T));
+    Console.WriteLine($"Entrada: {mouse.Count} amostras de mouse, {keyEvents.Count} eventos de teclado/botao ({Path.GetFileName(inputPath)})");
+}
+else if (File.Exists(inputPath))
+{
+    Console.WriteLine("Aviso: arquivo de entrada encontrado, mas sem frames para alinhar o relogio; ignorado.");
+}
 
 foreach (var line in File.ReadLines(input))
 {
@@ -172,7 +259,27 @@ foreach (var line in File.ReadLines(input))
             if (playerKey >= 0 && k[3] == 0 && k[0] == pid0 && k[1] == pid1)
             {
                 wTrack.WriteLine($"{t},{x1},{y1},{x2},{y2},{k[2]}");
-                wAligned.WriteLine($"{t},{x1},{y1},{x2},{y2},{k[2]},{lastOutDir},{lastOutHex},{(lastOutT == 0 ? -1 : t - lastOutT)}");
+                // estado da entrada fisica no instante t (ultima amostra de mouse <= t; teclas seguradas ate t)
+                string mxS = "", myS = "", nxS = "", nyS = "";
+                if (mouse.Count > 0 && mouse[0].T <= t)
+                {
+                    while (mi + 1 < mouse.Count && mouse[mi + 1].T <= t) mi++;
+                    var m0 = mouse[mi];
+                    mxS = F(m0.X); myS = F(m0.Y);
+                    if (m0.W > 0 && m0.H > 0) { nxS = F(m0.X / m0.W, "F4"); nyS = F(m0.Y / m0.H, "F4"); }
+                }
+                while (ki < keyEvents.Count && keyEvents[ki].T <= t)
+                {
+                    var ke = keyEvents[ki++];
+                    switch (ke.Kind)
+                    {
+                        case "kd": case "md": heldKeys.Add(ke.Code); break;
+                        case "ku": case "mu": heldKeys.Remove(ke.Code); break;
+                        case "blur": heldKeys.Clear(); break;
+                    }
+                }
+                string held = string.Join("+", heldKeys.OrderBy(c => c, StringComparer.Ordinal));
+                wAligned.WriteLine($"{t},{x1},{y1},{x2},{y2},{k[2]},{lastOutDir},{lastOutHex},{(lastOutT == 0 ? -1 : t - lastOutT)},{mxS},{myS},{nxS},{nyS},{held}");
                 if (havePrev)
                 {
                     double dd = Math.Sqrt(Math.Pow(x1 - prevX, 2) + Math.Pow(y1 - prevY, 2));
@@ -208,6 +315,8 @@ var summary = new Dictionary<string, object?>
     ["source"] = Path.GetFileName(input),
     ["xor_key"] = "0x" + xorKey.ToString("X2"),
     ["player_id"] = playerKey < 0 ? null : "0x" + playerKey.ToString("X4"),
+    ["input_mouse_samples"] = mouse.Count,
+    ["input_key_events"] = keyEvents.Count,
     ["frames_total"] = frames,
     ["duration_s"] = frames == 0 ? 0 : (lastT - firstT) / 1000.0,
     ["in_0x14_frames"] = in14,
@@ -235,6 +344,10 @@ if (zip)
 }
 return 0;
 
+static string F(double v, string fmt = "F1") => v.ToString(fmt, CultureInfo.InvariantCulture);
+static double Num(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+static string Str(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
 static int IndexOfXor(byte[] data, byte[] pat, byte key)
 {
     for (int i = 0; i + pat.Length <= data.Length; i++)
@@ -245,3 +358,6 @@ static int IndexOfXor(byte[] data, byte[] pat, byte key)
     }
     return -1;
 }
+
+record MouseSample(double T, double X, double Y, int W, int H);
+record KeyEvent(double T, string Kind, string Code);

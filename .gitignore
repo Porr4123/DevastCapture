@@ -364,3 +364,6 @@ FodyWeavers.xsd
 # Saidas do decodificador
 *_refined/
 *_refined.zip
+
+# Gravacao de entrada (teclado/mouse) fica local por padrao
+*_input.jsonl
