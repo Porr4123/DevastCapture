@@ -29,6 +29,7 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 if (launch) LaunchBrowser(port, Arg("--chrome", ""), filter);
 
 var sw = Stopwatch.StartNew();
+int cmdId = 0;
 long count = 0, bytesIn = 0, bytesOut = 0, framesIn = 0, framesOut = 0;
 var urls = new Dictionary<string, string>();
 using var writer = new StreamWriter(outFile, append: false, new UTF8Encoding(false)) { AutoFlush = true };
@@ -66,6 +67,11 @@ try
     using var ws = new ClientWebSocket();
     await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
     await SendCmd(ws, 1, "Network.enable");
+    // Também captura WebSockets abertos em iframes e workers (alvos filhos da aba).
+    await SendCmd(ws, 4, "Target.setAutoAttach", new JsonObject
+    {
+        ["autoAttach"] = true, ["waitForDebuggerOnStart"] = false, ["flatten"] = true
+    });
     if (reload)
     {
         // WebSockets abertos antes de anexar não são vistos; recarregar garante captura desde o início.
@@ -94,6 +100,22 @@ try
 
         switch (method)
         {
+            case "Target.attachedToTarget":
+                {
+                    var sid = (string?)p["sessionId"];
+                    var info = p["targetInfo"];
+                    Console.WriteLine($"[alvo anexado] {(string?)info?["type"]} {(string?)info?["url"]}");
+                    if (sid != null)
+                    {
+                        await SendCmd(ws, ++cmdId + 100, "Network.enable", null, sid);
+                        await SendCmd(ws, ++cmdId + 100, "Target.setAutoAttach", new JsonObject
+                        {
+                            ["autoAttach"] = true, ["waitForDebuggerOnStart"] = false, ["flatten"] = true
+                        }, sid);
+                        await SendCmd(ws, ++cmdId + 100, "Runtime.runIfWaitingForDebugger", null, sid);
+                    }
+                    break;
+                }
             case "Network.webSocketCreated":
                 urls[(string)p["requestId"]!] = (string)p["url"]!;
                 Console.WriteLine($"[ws aberto] {(string)p["url"]!}");
@@ -112,7 +134,10 @@ try
 done:;
 }
 catch (OperationCanceledException) { }
+catch (WebSocketException) { Console.WriteLine("\nNavegador fechado."); }
 
+if (count == 0)
+    Console.WriteLine("\nNenhum frame capturado. Veja se apareceu '[ws aberto]' durante o jogo; se não, o jogo não usa WebSocket nesta aba.");
 Console.WriteLine($"\nResumo: {count} frames | entrada {framesIn} ({bytesIn} B) | saída {framesOut} ({bytesOut} B) | {sw.Elapsed:mm\\:ss}");
 Console.WriteLine($"Arquivo: {Path.GetFullPath(outFile)}");
 
@@ -148,9 +173,12 @@ void Record(string dir, JsonNode p)
     Console.WriteLine($"{sw.ElapsedMilliseconds,8} ms {(dir == "in" ? "<-" : "->")} {raw.Length,6} B  {preview}");
 }
 
-static Task SendCmd(ClientWebSocket ws, int id, string method)
+static Task SendCmd(ClientWebSocket ws, int id, string method, JsonObject? prm = null, string? sessionId = null)
 {
-    var bytes = Encoding.UTF8.GetBytes(new JsonObject { ["id"] = id, ["method"] = method }.ToJsonString());
+    var cmd = new JsonObject { ["id"] = id, ["method"] = method };
+    if (prm != null) cmd["params"] = prm;
+    if (sessionId != null) cmd["sessionId"] = sessionId;
+    var bytes = Encoding.UTF8.GetBytes(cmd.ToJsonString());
     return ws.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
 }
 
