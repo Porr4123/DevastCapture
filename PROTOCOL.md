@@ -4,7 +4,7 @@ Fonte: 22.594 frames, 1 WebSocket. Legenda: [OK] confirmado nos dados; [HIP] hip
 
 ## Entrada (servidor -> cliente), binario
 - [OK] Byte 0 = tipo. Tipo 0x14 (72%) = atualizacao do mundo, ~16 Hz (62 ms).
-- [OK] Tipo 0x14: bytes 1.. XOR 0xCF. Decodificado = 1 byte de cabecalho (quase sempre 0) + N registros de 20 bytes.
+- [OK] Tipo 0x14: bytes 1.. XOR com chave **que muda por sessao** (0xCF na sessao 1, 0x8F na sessao 2). Deteccao: byte mais frequente do payload (o claro e majoritariamente 0x00). O id do jogador tambem muda (0x0B16 -> 0x9804); e o registro tipo A mais frequente. Saida (47 5B...) NAO muda entre sessoes. Decodificado = 1 byte de cabecalho (quase sempre 0) + N registros de 20 bytes.
   (len-1) % 20 == 0 em 11.579/11.579 frames.
 - Registro (20 bytes, indices apos decodificar):
   - [OK] 8..9 x (u16 LE), 10..11 y (u16 LE); 12..15 segundo par (x2,y2). x2,y2 == x,y em 65% dos registros. Faixa: x 0..4550, y 0..14350.

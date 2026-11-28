@@ -11,9 +11,9 @@ using System.Text.Json;
 //   dotnet run --project DevastDecoder -- [arquivo.jsonl] [--out pasta] [--marker SYNC] [--no-zip]
 // Sem arquivo, usa o .jsonl mais recente de ./logs ou do diretorio atual.
 
-const byte XorKey = 0xCF;                    // tipo 0x14: bytes apos o 1o sao XOR 0xCF (confirmado)
+// tipo 0x14: bytes apos o 1o sao XOR com uma chave que MUDA por sessao (0xCF, 0x8F...): detectada abaixo
 const int RecordSize = 20;                   // registro de 20 bytes apos 1 byte de cabecalho
-byte[] playerId = { 0x16, 0x0B };            // hipotese: entidade do jogador local
+// id do jogador local: registro tipo A mais frequente (muda por sessao), detectado abaixo
 
 // frames de saida de 6 bytes (47 5B 7D B9 <b4> C9): b4 -> direcao (observado vs deslocamento)
 var dir6 = new Dictionary<byte, string>
@@ -53,6 +53,40 @@ string baseName = Path.GetFileNameWithoutExtension(input);
 outDir ??= Path.Combine(Path.GetDirectoryName(Path.GetFullPath(input))!, baseName + "_refined");
 Directory.CreateDirectory(outDir);
 byte[] markerBytes = Encoding.ASCII.GetBytes(marker);
+
+// pre-varredura 1: chave XOR = byte mais frequente do payload 0x14 (o texto claro e majoritariamente 0x00)
+var freq = new long[256];
+foreach (var line0 in File.ReadLines(input))
+{
+    if (string.IsNullOrWhiteSpace(line0)) continue;
+    using var d0 = JsonDocument.Parse(line0);
+    var r0 = d0.RootElement;
+    if (r0.GetProperty("dir").GetString() != "in" || r0.GetProperty("opcode").GetInt32() != 2) continue;
+    byte[] b0 = Convert.FromBase64String(r0.GetProperty("b64").GetString()!);
+    if (b0.Length > 1 && b0[0] == 0x14) for (int i = 1; i < b0.Length; i++) freq[b0[i]]++;
+}
+byte xorKey = (byte)Array.IndexOf(freq, freq.Max());
+
+// pre-varredura 2: id do jogador = registro tipo A (byte 3 == 0) mais frequente
+var idCount = new Dictionary<int, long>();
+foreach (var line1 in File.ReadLines(input))
+{
+    if (string.IsNullOrWhiteSpace(line1)) continue;
+    using var d1 = JsonDocument.Parse(line1);
+    var r1 = d1.RootElement;
+    if (r1.GetProperty("dir").GetString() != "in" || r1.GetProperty("opcode").GetInt32() != 2) continue;
+    byte[] b1 = Convert.FromBase64String(r1.GetProperty("b64").GetString()!);
+    if (b1.Length < 22 || b1[0] != 0x14) continue;
+    // frame: [0]=tipo, [1]=cabecalho, registros de 20 bytes a partir do indice 2
+    for (int o = 2; o + RecordSize <= b1.Length; o += RecordSize)
+    {
+        byte k0 = (byte)(b1[o] ^ xorKey), k1 = (byte)(b1[o + 1] ^ xorKey), k3 = (byte)(b1[o + 3] ^ xorKey);
+        if (k3 == 0) { int id = k0 | (k1 << 8); idCount[id] = idCount.GetValueOrDefault(id) + 1; }
+    }
+}
+int playerKey = idCount.Count == 0 ? -1 : idCount.OrderByDescending(kv => kv.Value).First().Key;
+byte pid0 = (byte)(playerKey & 0xFF), pid1 = (byte)((playerKey >> 8) & 0xFF);
+Console.WriteLine($"Chave XOR detectada: 0x{xorKey:X2} | id do jogador: " + (playerKey < 0 ? "?" : $"0x{playerKey:X4}"));
 
 StreamWriter Open(string name) => new(Path.Combine(outDir, name), false, new UTF8Encoding(false));
 static string Q(string s) => "\"" + s.Replace("\"", "\"\"") + "\"";
@@ -119,7 +153,7 @@ foreach (var line in File.ReadLines(input))
     {
         in14++;
         byte[] d = new byte[raw.Length - 1];
-        for (int i = 0; i < d.Length; i++) d[i] = (byte)(raw[i + 1] ^ XorKey);
+        for (int i = 0; i < d.Length; i++) d[i] = (byte)(raw[i + 1] ^ xorKey);
         int n = d.Length >= 1 ? (d.Length - 1) / RecordSize : 0;
         for (int r = 0; r < n; r++)
         {
@@ -135,7 +169,7 @@ foreach (var line in File.ReadLines(input))
                 k[2], k[4], k[5], x1, y1, x2, y2,
                 Convert.ToHexString(k.Slice(16, 4)), Convert.ToHexString(k)));
 
-            if (k[0] == playerId[0] && k[1] == playerId[1])
+            if (playerKey >= 0 && k[3] == 0 && k[0] == pid0 && k[1] == pid1)
             {
                 wTrack.WriteLine($"{t},{x1},{y1},{x2},{y2},{k[2]}");
                 wAligned.WriteLine($"{t},{x1},{y1},{x2},{y2},{k[2]},{lastOutDir},{lastOutHex},{(lastOutT == 0 ? -1 : t - lastOutT)}");
@@ -172,6 +206,8 @@ foreach (var w in new[] { wRec, wOther, wText, wOut, wTrack, wAligned, wMarkers 
 var summary = new Dictionary<string, object?>
 {
     ["source"] = Path.GetFileName(input),
+    ["xor_key"] = "0x" + xorKey.ToString("X2"),
+    ["player_id"] = playerKey < 0 ? null : "0x" + playerKey.ToString("X4"),
     ["frames_total"] = frames,
     ["duration_s"] = frames == 0 ? 0 : (lastT - firstT) / 1000.0,
     ["in_0x14_frames"] = in14,
