@@ -1,3 +1,5 @@
 <Solution>
-  <Project Path="DevastCapture.csproj" />
+  <Project Path="DevastCapture/DevastCapture.csproj" />
+  <Project Path="DevastDecoder/DevastDecoder.csproj" />
+  <Project Path="DevastReplay/DevastReplay.csproj" />
 </Solution>

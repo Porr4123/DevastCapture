@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DevastReplay - visualizador de trace</title>
+<style>
+:root{--bg:#10141a;--fg:#d8dee9;--mut:#7b8798;--pan:#171d26;--bd:#2a3342;--sel:#27405f;--acc:#6cb6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+header{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bd);flex-wrap:wrap}
+header b{color:var(--acc)}input,select,button{background:var(--pan);color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 8px;font:inherit}
+button{cursor:pointer}#tl{width:100%;height:70px;display:block;background:var(--pan);border-bottom:1px solid var(--bd);cursor:pointer}
+main{flex:1;display:flex;min-height:0}#list{flex:1.4;overflow:auto;position:relative;font:12px ui-monospace,Consolas,monospace}
+#det{flex:1;overflow:auto;padding:10px;border-left:1px solid var(--bd);white-space:pre-wrap;word-break:break-all;font:12px ui-monospace,Consolas,monospace}
+.row{height:20px;line-height:20px;padding:0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;position:absolute;left:0;right:0}
+.row:hover{background:#1c2430}.row.sel{background:var(--sel)}.t{color:var(--mut);display:inline-block;width:78px}.k{display:inline-block;width:110px;font-weight:600}
+#chips{display:flex;gap:6px;flex-wrap:wrap;padding:6px 12px;border-bottom:1px solid var(--bd)}
+.chip{padding:1px 8px;border-radius:10px;border:1px solid var(--bd);cursor:pointer;user-select:none}.chip.off{opacity:.35}
+#empty{padding:30px;color:var(--mut)}#stat{color:var(--mut)}
+@media(max-width:700px){main{flex-direction:column}#det{border-left:0;border-top:1px solid var(--bd)}}
+</style></head><body>
+<header><b>DevastReplay</b>
+<label>trace.jsonl <input type="file" id="f" accept=".jsonl,.json,.txt"></label>
+<input id="q" placeholder="buscar texto (ex.: keydown, ws.send, 0x47)" size="34">
+<label>tempo <select id="tm"><option value="rel">relativo ao 1o evento</option><option value="abs">epoch (ms)</option></select></label>
+<span id="stat"></span><span style="color:var(--mut)">&larr;&rarr;/j k: navegar &middot; clique na linha do tempo: saltar</span></header>
+<div id="chips"></div><canvas id="tl"></canvas>
+<main><div id="list"><div id="empty">Abra o trace.jsonl gerado pelo DevastReplay. Tudo e processado localmente no navegador.</div></div><div id="det"></div></main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const COL={'ws.msg':'#5aa9ff','ws.send':'#ffb454','ws.new':'#ffd866','ws.open':'#ffd866','ws.close':'#ff6b6b','ws.error':'#ff6b6b','tick':'#5c6678','timer.new':'#a78bfa','listener':'#7ad0a8','storage':'#e0a3ff','net.fetch':'#4dd0e1','net.xhr':'#4dd0e1','exception':'#ff5c5c','error':'#ff5c5c','console':'#c0c8d6','script':'#9be564','mark':'#ffffff'};
+const colOf=k=>COL[k]||(k.startsWith('replay')?'#ff8fab':k.startsWith('wasm')?'#f78c6c':'#8a97ab');
+let ev=[],view=[],off=new Set(),sel=-1,t0=0;const RH=20;
+function ts(e){return typeof e.t==='number'?e.t:0}
+function fmt(e){return $('tm').value==='abs'?String(Math.round(ts(e))):((ts(e)-t0)/1000).toFixed(3)+'s'}
+function summ(e){const o=[];for(const k in e){if(k==='k'||k==='t'||k==='stack')continue;let v=e[k];if(typeof v==='object')v=JSON.stringify(v);o.push(k+'='+String(v).slice(0,80))}return o.join('  ')}
+function load(text){ev=[];for(const l of text.split('\n')){if(!l.trim())continue;try{const o=JSON.parse(l);if(o&&o.k)ev.push(o)}catch(_){}}
+ ev.sort((a,b)=>ts(a)-ts(b));t0=ev.length?ts(ev[0]):0;off=new Set(['tick']);sel=-1;chips();apply()}
+function chips(){const c={};ev.forEach(e=>c[e.k]=(c[e.k]||0)+1);$('chips').innerHTML='';
+ Object.keys(c).sort().forEach(k=>{const s=document.createElement('span');s.className='chip'+(off.has(k)?' off':'');s.style.borderColor=colOf(k);s.textContent=k+' '+c[k];
+  s.onclick=()=>{off.has(k)?off.delete(k):off.add(k);s.classList.toggle('off');apply()};$('chips').appendChild(s)})}
+function apply(){const q=$('q').value.toLowerCase();view=[];ev.forEach((e,i)=>{if(off.has(e.k))return;if(q&&!(e.k+' '+summ(e)+' '+(e.hex||'')).toLowerCase().includes(q))return;view.push(i)});
+ $('stat').textContent=ev.length?view.length+' / '+ev.length+' eventos, '+((ts(ev[ev.length-1])-t0)/1000).toFixed(1)+' s':'';
+ const L=$('list');L.innerHTML='';const sp=document.createElement('div');sp.style.height=view.length*RH+'px';L.appendChild(sp);paint();drawTl()}
+function paint(){const L=$('list');const top=L.scrollTop,h=L.clientHeight;const a=Math.max(0,Math.floor(top/RH)-5),b=Math.min(view.length,Math.ceil((top+h)/RH)+5);
+ [...L.querySelectorAll('.row')].forEach(r=>r.remove());
+ for(let v=a;v<b;v++){const e=ev[view[v]],r=document.createElement('div');r.className='row'+(view[v]===sel?' sel':'');r.style.top=v*RH+'px';
+  r.innerHTML='<span class="t"></span><span class="k" style="color:'+colOf(e.k)+'"></span><span class="s"></span>';
+  r.children[0].textContent=fmt(e);r.children[1].textContent=e.k;r.children[2].textContent=summ(e);r.onclick=()=>pick(view[v],false);L.appendChild(r)}}
+function pick(i,scroll){sel=i;const e=ev[i];const lines=[e.k+'   '+fmt(e)+'   (#'+i+')',''];
+ for(const k in e){if(k==='k'||k==='stack')continue;lines.push(k+': '+(typeof e[k]==='object'?JSON.stringify(e[k]):e[k]))}
+ if(Array.isArray(e.stack)&&e.stack.length){lines.push('','pilha de chamadas:');e.stack.forEach(s=>lines.push('  '+s))}
+ if(e.k==='script'&&e.file)lines.push('','codigo salvo em scripts/'+e.file);
+ $('det').textContent=lines.join('\n');if(scroll){const v=view.indexOf(i);if(v>=0){const L=$('list');if(v*RH<L.scrollTop||v*RH>L.scrollTop+L.clientHeight-RH)L.scrollTop=Math.max(0,v*RH-L.clientHeight/2)}}paint();drawTl()}
+function step(d){if(!view.length)return;let v=view.indexOf(sel);v=v<0?(d>0?0:view.length-1):Math.min(view.length-1,Math.max(0,v+d));pick(view[v],true)}
+function drawTl(){const c=$('tl'),dpr=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;const g=c.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,w,h);
+ if(!ev.length)return;const span=Math.max(1,ts(ev[ev.length-1])-t0),bins=Math.max(10,w>>1),cnt=new Array(bins).fill(0),big=new Array(bins).fill(null);
+ for(const i of view){const e=ev[i],b=Math.min(bins-1,Math.floor((ts(e)-t0)/span*bins));cnt[b]++;if(!big[b]||e.k==='exception'||e.k==='error')big[b]=e.k}
+ const mx=Math.max(1,...cnt);for(let b=0;b<bins;b++){if(!cnt[b])continue;const bh=Math.max(2,Math.log1p(cnt[b])/Math.log1p(mx)*(h-6));g.fillStyle=colOf(big[b]||'x');g.globalAlpha=big[b]?1:.55;g.fillRect(b*w/bins,h-bh,Math.max(1,w/bins-.5),bh)}
+ g.globalAlpha=1;if(sel>=0){const x=(ts(ev[sel])-t0)/span*w;g.fillStyle='#fff';g.fillRect(x,0,2,h)}}
+$('tl').onclick=e=>{if(!ev.length)return;const span=ts(ev[ev.length-1])-t0,t=t0+e.offsetX/$('tl').clientWidth*span;let best=-1,bd=1e18;for(const i of view){const d=Math.abs(ts(ev[i])-t);if(d<bd){bd=d;best=i}}if(best>=0)pick(best,true)};
+$('list').onscroll=paint;$('q').oninput=apply;$('tm').onchange=()=>{apply();if(sel>=0)pick(sel,false)};addEventListener('resize',()=>{paint();drawTl()});
+$('f').onchange=e=>{const f=e.target.files[0];if(f)f.text().then(load)};
+addEventListener('keydown',e=>{if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
+ if(e.key==='ArrowRight'||e.key==='ArrowDown'||e.key==='j'){step(1);e.preventDefault()}else if(e.key==='ArrowLeft'||e.key==='ArrowUp'||e.key==='k'){step(-1);e.preventDefault()}else if(e.key==='PageDown'){step(20);e.preventDefault()}else if(e.key==='PageUp'){step(-20);e.preventDefault()}});
+</script></body></html>

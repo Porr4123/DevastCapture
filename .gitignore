@@ -367,3 +367,6 @@ FodyWeavers.xsd
 
 # Gravacao de entrada (teclado/mouse) fica local por padrao
 *_input.jsonl
+
+# Saidas do DevastReplay
+replay_*/
